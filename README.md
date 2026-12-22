@@ -1,4 +1,4 @@
-# TEAM · 桌面方块识别与指令选取
+# TEAM · 桌面方块识别与连续分拣
 
 给出一张工作区照片和目标描述，程序返回候选编号、检测框、中心像素以及分拣预览。`inspect` 默认使用 `auto`，先在本地完成几何定位和明确的已知类别匹配，再将复杂语义或缺乏把握的识别交给 `gpt-6.3-astra`。新命令 `plan` 和 `verify` 默认使用 `local`。项目可模拟分拣流程，未接通机械臂和吸泵。
 
@@ -25,6 +25,18 @@ uv run --locked python -m team plan ..\image\049_four.jpg --prompt "把所有动
 ```
 
 `plan --backend auto` 可以将多条需要模型判断的指令合并为一次推理。`plan --stacked` 会暂停抓取并检查遮挡关系。`calibrate` 拟合定高平面，`verify` 比较动作前后的照片。详见[分拣、标定与反馈说明](docs/control.md)。
+
+## 试一次完全遮挡下的连续分拣
+
+下面的模拟使用固定相机和分层标定，无需课程照片或 API 密钥。
+
+```powershell
+uv run --locked python -m team --out out\sequence sequence docs\hidden.json --calibration docs\sim_layers.json --prompt "先把被汉堡压住的苹果放到 A 区，再把汉堡放到 B 区，剩下的放到 C 区"
+```
+
+第一帧里只能看到汉堡和哈士奇。程序暂存汉堡，重新观察，确认露出的是苹果后再分拣。成功时有 4 次搬运，3 个物体入区。打开 `out/sequence/hidden.sequence.json` 可对照每次观察和动作。加 `--interactive` 可在两步之间改指令或暂停。
+
+[分层标定与连续执行说明](docs/sequence.md) 还提供三层场景、故障注入、课程照片回放和复用已有 Astra 建议的方法。示例参数仅供模拟，未接入实机。
 
 ## 配置模型
 

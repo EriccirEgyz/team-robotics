@@ -58,7 +58,11 @@ def parse_tasks(prompt: str) -> list[Task]:
         )
         if not match or re.search(r"[A-D]\s*(?:区|箱|号箱)|\bbin\s+[A-D]\b", match[1], re.I):
             raise ValueError("每条分拣指令需明确一个 A–D 目的区，请用逗号分隔。")
-        raw = match[1].lower().strip()
+        raw = re.sub(
+            r"^(?:先把|先将|再将|再把|最后把|最后将|接下来把|最后|先|再)",
+            "",
+            match[1].lower().strip(),
+        ).strip()
         query = re.sub(r"^(?:所有的?|全部的?|每一个|all\s+)", "", raw).strip()
         if not query:
             raise ValueError("指令缺少目标。")
@@ -69,6 +73,10 @@ def parse_tasks(prompt: str) -> list[Task]:
     if not 1 <= len(tasks) <= 12 or tasks[0].query in _REMAINDER:
         raise ValueError("需要 1–12 条分拣指令，第一条需指定目标。")
     return tasks
+
+
+def is_remainder(task: Task) -> bool:
+    return task.query in _REMAINDER
 
 
 class Above(advisor.StrictModel):
@@ -186,7 +194,7 @@ def plan(
     tasks = parse_tasks(prompt)
     if backend not in {"auto", "openai", "local"}:
         raise ValueError("Unknown task backend.")
-    rest = tasks[-1].query in _REMAINDER
+    rest = is_remainder(tasks[-1])
     requested = tasks[:-1] if rest else tasks
     objects = {obj.id: obj for obj in scene.cubes}
     suspect = [

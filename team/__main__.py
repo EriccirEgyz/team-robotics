@@ -13,9 +13,12 @@ from .calibration import Calibration
 from .config import FORMATS, MODES, ROOT, Settings
 from .feedback import compare
 from .grounding import classify, gallery
+from .layers import Layers
+from .observations import Scenario
 from .pipeline import check_api, decide, parse_request, preview
 from .planning import plan
-from .simulation import simulate
+from .sequence import sequence
+from .simulation import FAULTS, simulate
 from .vision import Detector, Scene, load_rgb
 
 DEFAULT_DATA = ROOT.parent / "image"
@@ -130,6 +133,18 @@ def inspect_scene(args) -> dict:
 def task_commands(commands):
     cal = commands.add_parser("calibrate", help="fit and validate a fixed-height plane from JSON")
     cal.add_argument("profile", type=Path)
+    cal.add_argument("--layers", action="store_true", help="validate all fixed-camera planes")
+    seq = commands.add_parser(
+        "sequence", help="rescan after each move in simulation or photo replay"
+    )
+    seq.add_argument("scenario", type=Path, help="scene or annotated frames JSON")
+    seq.add_argument("--calibration", type=Path, required=True, help="layered calibration JSON")
+    seq.add_argument("--prompt", required=True)
+    seq.add_argument("--advice", type=Path, help="previous plan JSON for the first photo only")
+    seq.add_argument("--max-steps", type=int, default=32, help="includes temporary placements")
+    seq.add_argument("--interactive", action="store_true", help="review between verified steps")
+    seq.add_argument("--change-after", type=int, help="replace instructions after N verified steps")
+    seq.add_argument("--change", help="replacement instruction for remaining objects")
     sort = commands.add_parser("plan", help="plan one or more bin assignments, simulation only")
     sort.add_argument("image", type=Path)
     sort.add_argument("--prompt", required=True)
@@ -138,10 +153,9 @@ def task_commands(commands):
     )
     sort.add_argument("--simulate", action="store_true")
     sort.add_argument("--calibration", type=Path, help="table JSON, only used for simulation")
-    sort.add_argument(
-        "--fault", choices=["none", "miss", "shift", "misplace", "timeout"], default="none"
-    )
-    sort.add_argument("--fault-at", type=int, default=1, help="one-based simulated step")
+    for sub in (sort, seq):
+        sub.add_argument("--fault", choices=FAULTS, default="none")
+        sub.add_argument("--fault-at", type=int, default=1, help="one-based simulated step")
     verify = commands.add_parser("verify", help="review two frames from a fixed camera")
     verify.add_argument("before", type=Path)
     verify.add_argument("after", type=Path)
@@ -166,9 +180,52 @@ def task_commands(commands):
         )
 
 
+def _review_step(step, obs):
+    labels = "，".join(f"#{c.id} {c.label}（第{c.level}层）" for c in obs.blocks)
+    print(f"第 {step} 步已核对，当前桌面有 {labels}", file=sys.stderr)
+    print("回车继续，输入新指令替换剩余任务，或输入 q 暂停。", file=sys.stderr)
+    try:
+        return input()
+    except (EOFError, KeyboardInterrupt):
+        return "q"
+
+
+def run_sequence(args):
+    if (args.change_after is None) != (args.change is None):
+        raise ValueError("Use --change-after and --change together.")
+    callback = _review_step if args.interactive else None
+    if args.change_after is not None:
+        if (
+            args.interactive
+            or not args.change.strip()
+            or not 1 <= args.change_after <= args.max_steps
+        ):
+            raise ValueError("Supply a valid change step and prompt, without --interactive.")
+
+        def callback(step, obs):
+            return args.change if step == args.change_after else ""
+
+    report = sequence(
+        Scenario.read(args.scenario),
+        Layers.read(args.calibration),
+        args.prompt,
+        data=args.data,
+        advice=args.advice,
+        max_steps=args.max_steps,
+        fault=args.fault,
+        fault_at=args.fault_at,
+        after_step=callback,
+    )
+    report["profile"] = args.calibration.name
+    return report, f"{args.scenario.stem}.sequence.json"
+
+
 def run_task(args):
     if args.command == "calibrate":
-        return {"dry_run": True, **Calibration.read(args.profile).report()}, "calibration.json"
+        calibration = Layers.read(args.profile) if args.layers else Calibration.read(args.profile)
+        return {"dry_run": True, **calibration.report()}, "calibration.json"
+    if args.command == "sequence":
+        return run_sequence(args)
     detector = Detector(sorted(args.data.glob("*_empty.jpg")))
     options = dict(
         backend=args.backend, refresh=args.refresh, get_settings=lambda: settings_for(args)
@@ -293,7 +350,7 @@ def main() -> int:
             print(json.dumps(result, indent=2, ensure_ascii=False))
             ok = result["vision_ok"] if args.vision else result["model_listed"]
             return 0 if ok else 1
-        if args.command in {"plan", "calibrate", "verify"}:
+        if args.command in {"plan", "calibrate", "verify", "sequence"}:
             result, filename = run_task(args)
             dest = args.out / filename
         elif args.command == "evaluate":
@@ -304,7 +361,16 @@ def main() -> int:
             dest = args.out / f"{args.image.stem}.json"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        summary = {k: v for k, v in result.items() if k != "rows"}
+        summary = {k: v for k, v in result.items() if k not in {"rows", "observations", "trace"}}
+        if args.command == "sequence":
+            summary["actions"] = [
+                {
+                    k: v
+                    for k, v in action.items()
+                    if k in {"step", "label", "level", "destination", "status"}
+                }
+                for action in result["actions"]
+            ]
         if "simulation" in summary:
             summary["simulation"] = {k: v for k, v in summary["simulation"].items() if k != "trace"}
         print(json.dumps({**summary, "report": str(dest)}, ensure_ascii=False, indent=2))

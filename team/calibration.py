@@ -39,6 +39,11 @@ class Calibration:
             table = Table.model_validate_json(path.read_bytes())
         except ValidationError:
             raise ValueError("Invalid calibration file. See docs/sim_calibration.json.") from None
+        return cls.fit(table)
+
+    @classmethod
+    def fit(cls, table: Table):
+        """Validate and fit one plane, including its independent check points."""
         w, h = table.image_size
         if (
             min(w, h) <= 0

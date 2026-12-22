@@ -1,0 +1,21 @@
+{
+  "frames": [
+    {
+      "image": "052_stacked.jpg",
+      "measurements": [
+        {"id": 1, "level": 1, "label": "apple_redblock"},
+        {"id": 2, "level": 2, "top_px": [980,515]},
+        {"id": 3, "level": 1}
+      ]
+    },
+    {
+      "image": "051_four.jpg",
+      "measurements": [
+        {"id": 1, "level": 1},
+        {"id": 2, "level": 1},
+        {"id": 3, "level": 1},
+        {"id": 4, "level": 1}
+      ]
+    }
+  ]
+}

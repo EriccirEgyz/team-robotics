@@ -56,7 +56,7 @@ def verdict(evidence):
     }
 
 
-def _destination_check(before, after, target, roi):
+def destination_check(before, after, target, roi):
     # Deliberately conservative. Require a new, textured match at the expected bin.
     x1, y1, x2, y2 = roi
     height, width = before.shape[:2]
@@ -103,7 +103,7 @@ def compare(
     target = next((c for c in initial.cubes if c.id == target_id), None)
     if target is None:
         raise ValueError("Unknown source target ID.")
-    check = _destination_check(before, after, target, bin_roi) if bin_roi is not None else None
+    check = destination_check(before, after, target, bin_roi) if bin_roi is not None else None
     others = [c for c in initial.cubes if c != target]
     remaining = list(final.cubes)
     stable = True

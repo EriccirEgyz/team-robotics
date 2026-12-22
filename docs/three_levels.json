@@ -1,0 +1,7 @@
+{
+  "objects": [
+    {"label": "apple_redblock", "center_px": [820,500], "level": 1},
+    {"label": "burger", "center_px": [840,508], "level": 2},
+    {"label": "shoe", "center_px": [850,505], "level": 3}
+  ]
+}
