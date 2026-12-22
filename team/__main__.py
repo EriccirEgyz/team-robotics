@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -10,10 +9,15 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
-from .grounding import classify, gallery, match_label, match_openai
+from .calibration import Calibration
+from .config import FORMATS, MODES, ROOT, Settings
+from .feedback import compare
+from .grounding import classify, gallery
+from .pipeline import check_api, decide, parse_request, preview
+from .planning import plan
+from .simulation import simulate
 from .vision import Detector, Scene, load_rgb
 
-ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA = ROOT.parent / "image"
 COUNTS = {"empty": 0, "single": 1, "two": 2, "three": 3, "four": 4}
 
@@ -77,37 +81,34 @@ def evaluate(data: Path) -> dict:
     }
 
 
-def choose_remote(frame, scene, args):
-    from openai import OpenAI, OpenAIError
+def api_options(parser):
+    parser.add_argument("--model", help="override OPENAI_MODEL (default gpt-6.3-astra)")
+    parser.add_argument("--api-mode", choices=MODES, help="override TEAM_API_MODE")
+    parser.add_argument("--api-format", choices=FORMATS, help="override TEAM_API_FORMAT")
 
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise ValueError("Missing OPENAI_API_KEY. Use --backend local for offline matching.")
-    try:
-        with OpenAI(timeout=25, max_retries=0) as client:
-            return match_openai(frame, scene, args.prompt, args.model, client)
-    except OpenAIError as exc:
-        raise ValueError(
-            f"OpenAI request failed ({type(exc).__name__}). No target selected."
-        ) from exc
+
+def settings_for(args):
+    return Settings.load(model=args.model, mode=args.api_mode, output_format=args.api_format)
 
 
 def inspect_scene(args) -> dict:
+    query, destination = parse_request(args.prompt, args.bin)
     detector = Detector(sorted(args.data.glob("*_empty.jpg")))
     frame = load_rgb(args.image)
     scene = detector.detect(frame)
-    labels = {}
-    selection = None
-    if args.backend == "local" and scene.cubes:
-        labels = classify(frame, scene, gallery(args.data, detector, exclude=args.image))
-    if args.prompt:
-        selection = (
-            choose_remote(frame, scene, args)
-            if args.backend == "openai"
-            else match_label(args.prompt, labels).checked(scene)
-        )
-    preview = None
-    if selection and selection.status == "matched" and len(selection.ids) == 1 and args.bin:
-        preview = {"target_id": selection.ids[0], "destination": args.bin}
+    decision = decide(
+        frame,
+        scene,
+        query,
+        backend=args.backend,
+        data=args.data,
+        detector=detector,
+        image=args.image,
+        get_settings=lambda: settings_for(args),
+        refresh=args.refresh,
+    )
+    selection = decision.selection
+    labels = decision.labels or {}
     selected = set(selection.ids) if selection and selection.status == "matched" else set()
     args.out.mkdir(parents=True, exist_ok=True)
     image_path = args.out / f"{args.image.stem}.annotated.jpg"
@@ -119,30 +120,151 @@ def inspect_scene(args) -> dict:
         "backend": args.backend,
         "labels": labels,
         "selection": selection.model_dump() if selection else None,
-        "preview": preview,
+        "preview": preview(selection, destination),
+        "route": decision.route,
+        "api": decision.api or {"requests": 0},
         "overlay": str(image_path),
     }
 
 
+def task_commands(commands):
+    cal = commands.add_parser("calibrate", help="fit and validate a fixed-height plane from JSON")
+    cal.add_argument("profile", type=Path)
+    sort = commands.add_parser("plan", help="plan one or more bin assignments, simulation only")
+    sort.add_argument("image", type=Path)
+    sort.add_argument("--prompt", required=True)
+    sort.add_argument(
+        "--stacked", action="store_true", help="review possible occlusions, never move"
+    )
+    sort.add_argument("--simulate", action="store_true")
+    sort.add_argument("--calibration", type=Path, help="table JSON, only used for simulation")
+    sort.add_argument(
+        "--fault", choices=["none", "miss", "shift", "misplace", "timeout"], default="none"
+    )
+    sort.add_argument("--fault-at", type=int, default=1, help="one-based simulated step")
+    verify = commands.add_parser("verify", help="review two frames from a fixed camera")
+    verify.add_argument("before", type=Path)
+    verify.add_argument("after", type=Path)
+    verify.add_argument("--target-id", required=True, type=int, help="ID in BEFORE only")
+    verify.add_argument(
+        "--bin-roi",
+        type=int,
+        nargs=4,
+        metavar=("X1", "Y1", "X2", "Y2"),
+        help="expected destination rectangle in pixels",
+    )
+    for sub in (sort, verify):
+        api_options(sub)
+        sub.add_argument(
+            "--backend",
+            choices=["local", "auto", "openai"],
+            default="local",
+            help="auto and openai may send candidate crops to your gateway",
+        )
+        sub.add_argument(
+            "--refresh", action="store_true", help="bypass the structured response cache"
+        )
+
+
+def run_task(args):
+    if args.command == "calibrate":
+        return {"dry_run": True, **Calibration.read(args.profile).report()}, "calibration.json"
+    detector = Detector(sorted(args.data.glob("*_empty.jpg")))
+    options = dict(
+        backend=args.backend, refresh=args.refresh, get_settings=lambda: settings_for(args)
+    )
+    if args.command == "verify":
+        before, after = load_rgb(args.before), load_rgb(args.after)
+        result = compare(
+            before,
+            after,
+            detector.detect(before),
+            detector.detect(after),
+            args.target_id,
+            bin_roi=args.bin_roi,
+            **options,
+        )
+        return {
+            "dry_run": True,
+            "before": args.before.name,
+            "after": args.after.name,
+            "target_id": args.target_id,
+            "bin_roi": args.bin_roi,
+            **result,
+        }, f"{args.before.stem}-{args.after.stem}.verify.json"
+    if not args.simulate and (args.calibration or args.fault != "none" or args.fault_at != 1):
+        raise ValueError("Calibration and fault options require --simulate.")
+    calibration = Calibration.read(args.calibration) if args.calibration else None
+    frame = load_rgb(args.image)
+    if calibration and calibration.table.image_size != frame.shape[1::-1]:
+        raise ValueError("Calibration and image size differ.")
+    scene = detector.detect(frame)
+    labels = {}
+    if scene.cubes and args.backend != "openai":
+        try:
+            refs = gallery(args.data, detector, exclude=args.image)
+            labels = classify(frame, scene, refs, conservative=True)
+        except (ValueError, OSError):
+            labels = {}
+    task = plan(frame, scene, args.prompt, labels, stacked=args.stacked, **options)
+    report = {
+        "image": args.image.name,
+        "dry_run": True,
+        "backend": args.backend,
+        **asdict(scene),
+        "local_labels": labels,
+        **task,
+    }
+    if args.simulate:
+        report["simulation"] = simulate(
+            task, scene, calibration=calibration, fault=args.fault, fault_at=args.fault_at
+        )
+        if calibration:
+            report["simulation"]["profile"] = args.calibration.name
+            report["simulation"]["max_check_error_mm"] = calibration.check_error_mm
+        if args.fault != "none":
+            report["simulation"]["injected"] = {"fault": args.fault, "step": args.fault_at}
+    return report, f"{args.image.stem}.plan.json"
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TEAM · tabletop vision (dry run only)")
+    parser = argparse.ArgumentParser(
+        prog="python -m team", description="TEAM · tabletop vision (dry run only)"
+    )
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="course image directory")
     parser.add_argument("--out", type=Path, default=ROOT / "out")
     commands = parser.add_subparsers(dest="command", required=True)
+    task_commands(commands)
     commands.add_parser("evaluate", help="score counts without sending data anywhere")
+    check = commands.add_parser(
+        "api-check", help="list gateway models and optionally test synthetic images"
+    )
+    api_options(check)
+    probe = check.add_mutually_exclusive_group()
+    probe.add_argument(
+        "--config-only", action="store_true", help="check settings locally, no API traffic"
+    )
+    probe.add_argument(
+        "--vision", action="store_true", help="also run one billable synthetic vision test"
+    )
     show = commands.add_parser("inspect", help="detect and optionally select cube IDs")
+    api_options(show)
+    show.add_argument(
+        "--refresh", action="store_true", help="skip cached selections for this request"
+    )
     show.add_argument("image", type=Path)
     show.add_argument(
         "--backend",
-        choices=["local", "geometry", "openai"],
-        default="local",
-        help="openai sends object crops and prompt to the API",
+        choices=["auto", "local", "geometry", "openai"],
+        default="auto",
+        help="auto resolves known labels locally and may send crops and prompt to the API",
     )
     show.add_argument("--prompt", help="local label or natural language for OpenAI")
     show.add_argument("--bin", choices=["A", "B", "C", "D"], help="dry-run destination only")
-    show.add_argument("--model", default="gpt-6.1-terra")
     args = parser.parse_args()
     if args.command == "inspect":
+        if args.prompt is not None and not args.prompt.strip():
+            parser.error("Empty prompt")
         if args.backend == "openai" and not args.prompt:
             parser.error("OpenAI requires --prompt")
         if args.prompt and args.backend == "geometry":
@@ -150,7 +272,31 @@ def main() -> int:
         if args.bin and not args.prompt:
             parser.error("--bin requires --prompt")
     try:
-        if args.command == "evaluate":
+        if args.command == "api-check":
+            settings = settings_for(args)
+            if args.config_only:
+                issues = settings.issues()
+                print(
+                    json.dumps(
+                        {
+                            "model": settings.model,
+                            "mode": settings.mode,
+                            "format": settings.format,
+                            "configured": not issues,
+                            "issues": issues,
+                        },
+                        indent=2,
+                    )
+                )
+                return int(bool(issues))
+            result = check_api(settings, args.vision)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            ok = result["vision_ok"] if args.vision else result["model_listed"]
+            return 0 if ok else 1
+        if args.command in {"plan", "calibrate", "verify"}:
+            result, filename = run_task(args)
+            dest = args.out / filename
+        elif args.command == "evaluate":
             result = evaluate(args.data)
             dest = args.out / "counts.json"
         else:
@@ -159,9 +305,11 @@ def main() -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         summary = {k: v for k, v in result.items() if k != "rows"}
+        if "simulation" in summary:
+            summary["simulation"] = {k: v for k, v in summary["simulation"].items() if k != "trace"}
         print(json.dumps({**summary, "report": str(dest)}, ensure_ascii=False, indent=2))
         return 1 if result.get("errors") else 0
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, cv2.error) as exc:
         print(f"TEAM: {exc}", file=sys.stderr)
         return 1
 

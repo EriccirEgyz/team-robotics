@@ -1,7 +1,7 @@
 [project]
 name = "team-robotics"
-version = "0.1.0"
-description = "Offline-first vision and language grounding for tabletop cube sorting"
+version = "0.2.0"
+description = "Hybrid vision and language grounding for tabletop cube sorting"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "numpy>=2.0,<2.3",
@@ -9,11 +9,13 @@ dependencies = [
     "pillow>=11.2",
     "opencv-python-headless>=4.10,<5",
     "openai>=3.74,<4",
+    "httpx2>=2.14,<3",
+    "python-dotenv>=1.0,<2",
     "pydantic>=2.9,<3",
 ]
 
 [dependency-groups]
-dev = ["httpx2>=2.14", "pytest>=8.3", "ruff>=0.11"]
+dev = ["pytest>=8.3", "ruff>=0.11"]
 
 [tool.uv]
 package = false
