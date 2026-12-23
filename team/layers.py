@@ -23,6 +23,7 @@ class UpperPlane(StrictModel):
 
 class LayerTable(Table):
     upper_planes: list[UpperPlane]
+    receive_mm: tuple[float, float, float] | None = None
     cube_mm: float = Field(gt=0)
     side_tolerance_mm: float = Field(gt=0)
     buffers_px: list[Pixel]
@@ -48,6 +49,8 @@ class Layers:
             raise ValueError("Face tolerance must be below half a side.")
         if any(abs(a) > 180 for a in profile.orientation_deg):
             raise ValueError("Orientation must use degrees in [-180,180].")
+        if profile.receive_mm is not None and not 0 < profile.receive_mm[2] < profile.travel_z_mm:
+            raise ValueError("Invalid handover station height.")
         planes = [Calibration.fit(profile)]
         for upper in profile.upper_planes:
             dz = upper.pickup_z_mm - planes[-1].table.pickup_z_mm

@@ -1,0 +1,20 @@
+{
+  "interval_ms": 100,
+  "segments": [
+    {"phase":"empty", "frames":5},
+    {"phase":"held", "frames":7, "label":"apple_redblock"},
+    {"phase":"retreat", "frames":2, "label":"apple_redblock"},
+    {"phase":"alone", "frames":8, "label":"apple_redblock"},
+    {"phase":"empty", "frames":5},
+    {"phase":"held", "frames":7, "label":"shoe"},
+    {"phase":"empty", "frames":6},
+    {"phase":"held", "frames":8, "label":"husky"},
+    {"phase":"retreat", "frames":2, "label":"husky"},
+    {"phase":"alone", "frames":6, "label":"husky"},
+    {"phase":"empty", "frames":5},
+    {"phase":"held", "frames":6, "label":"shoe"},
+    {"phase":"retreat", "frames":2, "label":"shoe"},
+    {"phase":"alone", "frames":8, "label":"shoe"},
+    {"phase":"empty", "frames":5}
+  ]
+}

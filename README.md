@@ -1,112 +1,132 @@
-# TEAM · 桌面方块识别与连续分拣
+# TEAM · 听懂指令，识别方块，连续分拣
 
-给出一张工作区照片和目标描述，程序返回候选编号、检测框、中心像素以及分拣预览。`inspect` 默认使用 `auto`，先在本地完成几何定位和明确的已知类别匹配，再将复杂语义或缺乏把握的识别交给 `gpt-6.3-astra`。新命令 `plan` 和 `verify` 默认使用 `local`。项目可模拟分拣流程，未接通机械臂和吸泵。
+给出一条指令，比如“动物放到 A 区，水果放到 B 区，剩下的放到 C 区”，程序可以处理桌面上的一批方块，也可以逐个识别人手递来的方块。遇到遮挡时，可以先暂存上层方块，重新观察后再决定下一步。
 
-## 运行第一条指令
+**目前能运行图像识别、视频分析、指令解析和抓放模拟。** 机械臂、吸泵都没有接通。所有抓放结果均为模拟或回放记录，识别到递交动作无法证明吸盘已吸牢。
 
-需要 Python 3.10–3.13 和 uv。课程照片放在仓库旁边的 `image` 文件夹，目录结构为 `TEAM/image/` 与 `TEAM/team-robotics/`。在仓库根目录打开 PowerShell。
+## 刚加入小组，先跑这两个例子
+
+需要 Python 3.10–3.13 和 [uv](https://docs.astral.sh/uv/)。在仓库根目录打开 PowerShell。以下示例使用仓库内的场景数据，无需照片、摄像头、模型密钥或机械臂。
 
 ```powershell
 uv sync --locked
+
+# 例 1　人手递来四次，其中有一次拿回去了
+uv run --locked python -m team handover --demo --calibration docs\sim_layers.json
+
+# 例 2　开局看不到苹果，先移走汉堡，再检查下面的图案
+uv run --locked python -m team sequence docs\hidden.json --calibration docs\sim_layers.json --prompt "先把被汉堡压住的苹果放到 A 区，再把汉堡放到 B 区，剩下的放到 C 区"
+```
+
+| 看什么 | 预期结果 | 完整报告 |
+| --- | --- | --- |
+| 手递回放 | 苹果进 B，鞋被收回，哈士奇进 A，再次递入的鞋进 C。模拟分拣 3 次，取消 1 次 | `out/demo.handover.json` |
+| 遮挡分拣 | 汉堡先进入暂存位，苹果进 A，汉堡进 B，哈士奇进 C。共 4 次搬运 | `out/hidden.sequence.json` |
+
+终端显示摘要。用 `--out` 在子命令前另选输出目录，避免覆盖同名报告。例如 `uv run --locked python -m team --out out\trial handover --demo`。
+
+## 我们做到了哪一步
+
+| 能力 | 入口 | 已实现的流程 | 当前边界 |
+| --- | --- | --- | --- |
+| 看图找物 | [inspect](docs/recognition.md) | 检测方块、画框、匹配图案或方位、标出目标中心 | 桌面检测参数针对课程机位 |
+| 理解指令 | [plan](docs/control.md) | 拆分多条指令、匹配类别、处理“剩下的”、检查重复分配 | 多义目标、未知目标和遮挡会触发复核 |
+| 坐标标定 | [calibrate](docs/sequence.md) | 按固定相机的不同顶面高度分别拟合像素到毫米的映射，检查误差和禁区 | 仓库只提供合成标定数据 |
+| 分层与连续执行 | [sequence](docs/sequence.md) | 上层暂存、重新观察、跨帧找回目标、途中改指令、模拟故障 | 模拟场景或有测量标注的照片回放 |
+| 人递给机器 | [handover](docs/handover.md) | 检测手掌与方块、判断递交和撤回、按同一条指令连续分拣 | 单 RGB 视觉判断与固定接收位模拟，尚未实机验证 |
+| 动作反馈 | [verify](docs/control.md) | 比较前后帧，检查原位置、邻块和目标区 | 仅凭原位置变空无法确认投放成功 |
+| 性能与接口 | [evaluate、api-check](docs/recognition.md) | 统计课程照片的计数结果，检查可选模型接口 | 计数准确率与实际抓取成功率分别评估 |
+
+## 流程一 · 桌面上的方块
+
+```mermaid
+flowchart LR
+    A[照片和指令] --> B[检测与目标匹配]
+    B --> C{有遮挡吗}
+    C -->|有层高证据| D[暂存上层方块]
+    D --> E[重新观察与匹配]
+    E --> C
+    C -->|证据不足| F[暂停复核]
+    C -->|无遮挡| G[模拟抓取与投放]
+    G --> H{反馈是否通过}
+    H -->|否| F
+    H -->|还有任务| E
+    H -->|全部完成| I[结束]
+```
+
+**单帧规划**适合查看当前图片能做什么。把课程照片放在仓库旁的 `TEAM/image/` 下，仓库目录为 `TEAM/team-robotics/`。也可在子命令前用 `--data` 指定图片目录。
+
+```powershell
 uv run --locked python -m team inspect ..\image\038_two.jpg --backend local --prompt "把绿色方块上的苹果放到 B 区"
+uv run --locked python -m team plan ..\image\049_four.jpg --prompt "动物放到 A 区，水果放到 B 区，剩下的放到 C 区" --simulate
 uv run --locked python -m team evaluate
 ```
 
-第一条识别命令应选中左侧的 1 号，在 `out/038_two.annotated.jpg` 绿色标框显示，`out/038_two.json` 中的 `preview` 记录目的地 B。改成“苹果”会返回两个候选和 `ambiguous`，此时没有单块分拣预览。
+第一条会在 `out/038_two.annotated.jpg` 标出目标。第二条使用单帧模拟分拣，遇到疑似堆叠会暂停。第三条在原有 56 张课程照片中对 51 张非堆叠图计数，另外 5 张堆叠图单独记录。
 
-`evaluate` 只在本地评估数量，报告为 `out/counts.json`。同名报告会被更新。用 `--data` 和 `--out` 在子命令前分别指定课程照片目录和输出目录。使用已有环境时也可以直接运行 `.\.venv\Scripts\python.exe -m team` 并加上对应子命令。
-
-## 多步分拣与执行检查
-
-在仓库根目录运行下面的命令即可在第 049 张照片上模拟四次搬运，报告保存在 `out/049_four.plan.json`。
+**连续执行**每次只规划一步。照片里的 3 号方块在下一帧可能已经变成 4 号，因此用 `track` 记录物体身份，用 `frame_id` 记录当前帧编号。下面的三层场景可以在动作间改指令。
 
 ```powershell
-uv run --locked python -m team plan ..\image\049_four.jpg --prompt "把所有动物放到 A 区，水果放到 B 区，剩下的放到 C 区" --simulate
+uv run --locked python -m team calibrate docs\sim_layers.json --layers
+uv run --locked python -m team sequence docs\three_levels.json --calibration docs\sim_layers.json --prompt "把第一层的苹果放到 A 区，剩下的放到 C 区" --interactive
 ```
 
-`plan --backend auto` 可以将多条需要模型判断的指令合并为一次推理。`plan --stacked` 会暂停抓取并检查遮挡关系。`calibrate` 拟合定高平面，`verify` 比较动作前后的照片。详见[分拣、标定与反馈说明](docs/control.md)。
+按回车继续，输入完整新指令替换剩余任务，输入 `q` 暂停。已确认入区的物体不会重复分配。更多例子见[两张照片回放、暂存位和失败处理](docs/sequence.md)。
 
-## 试一次完全遮挡下的连续分拣
+## 流程二 · 直接用手递方块
 
-下面的模拟使用固定相机和分层标定，无需课程照片或 API 密钥。
+一次输入分拣规则，每次只递一个方块。模拟中的吸盘提前停在固定接收位。摄像头观察人把方块递过来，程序不会生成追着手移动或向手下压的轨迹。
+
+| 阶段 | 程序观察什么 | 结果 |
+| --- | --- | --- |
+| 准备 | 接收区清空并取得背景 | 等待手和方块共同出现 |
+| 递入 | 手掌靠近方块，前景轮廓相接，顶面清晰稳定约 0.5 秒 | 记录 `offer_ready` 和模拟吸附 |
+| 撤手 | 看见手移开，原位置仍是同一个方块，周围持续清空约 0.4 秒 | 记录视觉交接，再模拟分拣 |
+| 收回或换物 | 方块也消失、物体被调换、手再次伸回或画面中断 | 取消本次，清空接收区再试 |
+| 下一件 | 上一件已移走，接收区连续空置至少 0.3 秒 | 重新等待，避免同一件被重复计数 |
+
+手递也支持中途改指令。运行 `uv run --locked python -m team handover --demo --interactive`，苹果进 B 区后输入“接下来全部放到 D 区”。后续成功接收的哈士奇和鞋会改送 D 区。按回车沿用当前规则。
+
+### 用自己的摄像头或录像试
 
 ```powershell
-uv run --locked python -m team --out out\sequence sequence docs\hidden.json --calibration docs\sim_layers.json --prompt "先把被汉堡压住的苹果放到 A 区，再把汉堡放到 B 区，剩下的放到 C 区"
+# 仅第一次需要，下载并校验约 3.9 MB 的 OpenCV 手掌模型
+uv run --locked python -m team hand-model
+
+# 不需要课程图库，先确认手和方块能被识别
+uv run --locked python -m team handover --camera 0 --prompt "把所有方块放到 A 区"
+
+# 已有本地录像时，替换路径。按图案分区需要上面的课程图库
+uv run --locked python -m team handover --video .\handover.mp4 --prompt "动物放到 A 区，水果放到 B 区，剩下的放到 C 区"
 ```
 
-第一帧里只能看到汉堡和哈士奇。程序暂存汉堡，重新观察，确认露出的是苹果后再分拣。成功时有 4 次搬运，3 个物体入区。打开 `out/sequence/hidden.sequence.json` 可对照每次观察和动作。加 `--interactive` 可在两步之间改指令或暂停。
+固定相机，先让画面中央留空。手持方块两侧，将带图案的一面朝向相机，停稳。终端会报告递交意图。**请在有桌面承托的位置做视觉演练，切勿对着正在运行的机械臂操作或在空中松手。** 想测试撤回就把方块一起拿走。想演练完整流程就让方块留在桌面，手沿侧面移出画面，等模拟分拣完成再移走方块。
 
-[分层标定与连续执行说明](docs/sequence.md) 还提供三层场景、故障注入、课程照片回放和复用已有 Astra 建议的方法。示例参数仅供模拟，未接入实机。
+默认接收位在画面中央，预期边长为短边的五分之一。使用 `--zone 320 240 96` 可指定中心和边长，单位为像素。按 Ctrl+C 结束。没有直播窗口，不保存原始视频。详见[如何调试接收位、看懂取消原因和验证结果](docs/handover.md)。
 
-## 配置模型
+## 哪些环节会用 Astra
 
-已有 `.env` 时直接编辑。第一次克隆仓库时先运行下面的命令。
+OpenCV 和本地图库负责常规识别，程序负责坐标、时序、目标区选择和异常处理。Astra 可辅助理解开放词汇、复核遮挡关系及分析失败原因。
 
-```powershell
-if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
-```
-
-仅在仓库根目录的 `.env` 或当前进程中配置凭据。请勿把密钥写入源码、命令行参数或可提交的 `.env.example`。使用第三方网关前，确认允许向该服务发送候选图片。
-
-| 配置项 | 约定 |
+| 命令 | 默认联网行为 |
 | --- | --- |
-| `OPENAI_BASE_URL` | 使用服务商提供的 HTTPS API 地址，例如 `https://api.openai.com/v1`。只提供域名或主机和端口时会补上 `/v1`。带自定义路径前缀时请写完整版本路径。 |
-| `OPENAI_API_KEY` | 填写该服务商签发的有效密钥。已泄露的密钥应先撤销。 |
-| `OPENAI_MODEL` | 默认 `gpt-6.3-astra`。网关如使用别名，以模型列表和实测为准。 |
-| `TEAM_API_MODE` | `auto`、`responses` 或 `chat`。已知只支持 Chat Completions 的网关建议直接设为 `chat`。 |
-| `TEAM_API_FORMAT` | 默认 `json_schema`。仅支持 JSON 模式的网关用 `json_object`，不接受格式参数时用 `prompt`。三者均在本地严格校验。 |
-| `TEAM_API_TIMEOUT` | SDK 超时秒数，默认 40。 |
-| `TEAM_ALLOW_HTTP` | 默认 `false`，允许本机回环地址。其他 HTTP 地址会被拦截。设为 `true` 会关闭这项保护，凭据和图片可能明文传输，建议使用 HTTPS。 |
+| `inspect` | 默认 `auto`，复杂指令可能发送局部图。只在本地运行请加 `--backend local` |
+| `plan`、`verify`、`handover` | 默认 `local`。手递的 `--backend auto` 仅在视觉交接后按需发送顶面裁图和分类条件，默认预算 1 次 |
+| `sequence`、`calibrate`、`evaluate` | 不调用模型。`sequence --advice` 可读已有规划报告 |
+| `hand-model`、`api-check` | 前者下载公开权重。后者默认查询模型列表，加 `--config-only` 仅检查本地设置，加 `--vision` 可能计费 |
 
-命令行的 `--model`、`--api-mode`、`--api-format` 优先于环境变量，环境变量优先于 `.env`。切换服务商时请把地址和密钥放在同一配置来源，避免将其他项目的密钥发往新地址。
+[模型配置、照片识别和评测说明](docs/recognition.md)列出了环境变量、缓存、示例和 API 自检方法。密钥仅放在本机 `.env`。使用第三方服务前需确认图片可以外发。
 
-### 分步自检
+## 从哪里读代码
 
-```powershell
-uv run --locked python -m team api-check --config-only
-uv run --locked python -m team api-check
-uv run --locked python -m team api-check --vision
-```
-
-1. `--config-only` 仅读本机设置并报告配置问题，不发请求、不输出密钥。
-2. 普通自检读取 `GET /models`，返回模型列表与 `model_listed`。列出模型不代表它支持图片或结构化输出。
-3. `--vision` 读取列表后用两张合成色块验证图片与返回格式，可能产生一次推理费用。正确选出蓝色方块时 `vision_ok` 为真。可对照请求中的 `model` 和网关响应中的 `api.reported_model` 检查是否有别名映射。若列表端点返回 404、405 或 501，仍会尝试视觉测试。检查失败会返回非零退出码。
-
-接口模式为 `auto` 时先尝试 `/responses`。只有出现路径不受支持一类的错误时，才改试一次同一网关的 `/chat/completions`。没有 SDK 自动重试。鉴权失败、限流、超时、模型不存在、拒答或不合法的输出均会停止。若网关明确不支持 JSON Schema，可先用 `api-check --vision --api-mode chat --api-format json_object` 验证兼容性，再将成功的组合写入 `.env`。
-
-## inspect 如何控制调用量
-
-```powershell
-# 几何条件直接在本地计算
-uv run --locked python -m team inspect ..\image\049_four.jpg --prompt "最左边的方块" --bin A
-
-# 开放词汇会发送候选局部图和目标描述，可能产生费用
-uv run --locked python -m team inspect ..\image\049_four.jpg --prompt "把印着犬类图案的方块放到 D 区"
-```
-
-| `--backend` | 行为 |
+| 关心的部分 | 代码 |
 | --- | --- |
-| `auto` | 默认。无提示、空工作区、明确编号或方位不调用模型。简单已知标签先用本地样本匹配，分类不确定、参考样本缺失或复杂语义才交给模型。 |
-| `geometry` | 只返回几何候选，不接受提示。 |
-| `local` | 使用本地样本与固定词表，始终不联网。 |
-| `openai` | 跳过本地分类，使用模型或已校验的缓存结果。空工作区不会调用模型。 |
-
-每条识别查询将所有候选的局部图、编号、中心像素和目标描述合并为一次请求。`plan` 会附带检测框，`verify` 仅发送必要局部图和观测信息。程序不发送整张原图、文件名或单块样本库。Astra 使用低推理强度，输出上限为 1024 tokens。普通识别不会先请求模型列表。
-
-重复的目标描述、候选图像、几何信息及模型配置会命中 `.cache/selections/`。缓存只保存选择状态和编号，使用前会再次核验。加 `--refresh` 可跳过读取、重新推理。报告中的 `route` 标明本次处理路径，`api.requests` 记录推理端点请求次数（含失败后换接口的请求），`api.endpoint` 和 token 用量在可用时返回。
-
-目的地可经 `--bin A/B/C/D` 指定，或使用“把…放到 B 区”和“Put … into bin B”等句式。仅有一个确定目标和一个明确目的地时生成预览。多目标查询可返回多个编号。未知编号、重复编号或目的地冲突会报错。
-
-本地分类从 `*_single_*.jpg` 的文件名提取类别，排除查询图片本身，按中心的颜色和纹理直方图做近邻匹配。固定词表见 `team/grounding.py`。新图案、遮挡和光照变化仍可能导致误判。
-
-## 视觉与评测约定
-
-1. `team/vision.py` 中的 `Board` 针对 1920×1080 课程相机设置工作区和角标位置。更换机位需重新测量。
-2. 利用 `*_empty.jpg` 的中位数背景和两个角标做平移、旋转及尺度对齐。仅剩一个角标时只校正平移。两个均不可见时返回错误。
-3. 通过背景差分、形态学处理和距离变换分离相邻物体。编号按中心从左到右排列，换帧后可能改变。坐标以原图左上角为原点，框使用左闭右开的 `[x1,y1,x2,y2]`。中心仍是二维估计值。
-4. `evaluate` 从文件名的第二段读取期望数量（empty、single、two、three、four）。评估空场时会把当前图从参考集剔除。堆叠样本只记录预测，遮挡和高度需要单独验证。
-
-在现有 56 张课程照片上，51 张非堆叠图的预测数量全部符合文件名，另 5 张堆叠图未计分。参数在这批图上开发过。这项结果只反映样本内计数，检测框 IoU、中心误差、未知类别、API 实测及抓取成功率仍待验证。
+| 命令入口和报告生成 | [`__main__.py`](team/__main__.py) |
+| 检测、分类、指令解析 | [vision.py](team/vision.py) · [grounding.py](team/grounding.py) · [planning.py](team/planning.py) |
+| 多层定位、跨帧匹配、任务循环 | [layers.py](team/layers.py) · [observations.py](team/observations.py) · [sequence.py](team/sequence.py) |
+| 手掌检测、手持方块定位、递交状态 | [palm.py](team/palm.py) · [handvision.py](team/handvision.py) · [handover.py](team/handover.py) |
+| 轨迹模拟、投放确认 | [simulation.py](team/simulation.py) · [feedback.py](team/feedback.py) |
+| 模型调用和本地校验 | [advisor.py](team/advisor.py) · [gateway.py](team/gateway.py) |
 
 ## 开发检查
 
@@ -116,6 +136,4 @@ uv run --locked ruff check team tests
 uv run --locked ruff format --check team tests
 ```
 
-测试使用模拟 HTTP 响应验证 OpenAI SDK 的请求及解析，不需要密钥。实拍回归测试在没有原始课程照片时会跳过。
-
-开发参考包括 [模型说明](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[视觉输入](https://developers.openai.com/api/docs/guides/images-vision)和[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)。第三方网关的支持范围需要自行验证。
+测试用模拟 HTTP 响应，无需真实密钥。缺少课程照片或本地手掌权重时，相关可选测试会跳过。实机接入前仍需确认机械臂与吸泵型号，实测相机标定、吸附反馈和安全防护。

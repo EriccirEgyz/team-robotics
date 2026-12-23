@@ -16,7 +16,7 @@ def waypoints(pick, drop, travel_z):
     }
 
 
-def dry_transfer(step, target, dest, points, fault, *, orientation=None):
+def dry_transfer(step, target, dest, points, fault, *, orientation=None, received=False):
     """Record expected motion, without claiming any camera confirmation."""
     trace = []
 
@@ -28,14 +28,18 @@ def dry_transfer(step, target, dest, points, fault, *, orientation=None):
                 record["rxyz_deg"] = list(orientation)
         trace.append(record)
 
-    event("check_scene")
-    if fault == "shift":
-        return trace, None, "displaced_or_replaced"
-    event("above_source")
-    if fault == "timeout":
-        return trace, None, "timeout"
-    event("lower_to_pick")
-    event("suction_on")
+    if received:
+        # The receiver stayed parked throughout the offer. Do not approach the hand.
+        event("simulated_receive")
+    else:
+        event("check_scene")
+        if fault == "shift":
+            return trace, None, "displaced_or_replaced"
+        event("above_source")
+        if fault == "timeout":
+            return trace, None, "timeout"
+        event("lower_to_pick")
+        event("suction_on")
     event("lift")
     event("check_pick")
     if fault == "miss":

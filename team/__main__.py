@@ -130,6 +130,164 @@ def inspect_scene(args) -> dict:
     }
 
 
+def hand_commands(commands):
+    commands.add_parser("hand-model", help="download and verify the OpenCV Zoo palm detector")
+    cmd = commands.add_parser("handover", help="RGB hand-to-robot handover, simulation only")
+    source = cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--demo", action="store_true", help="built-in annotated replay, no model needed"
+    )
+    source.add_argument("--replay", type=Path, help="local annotated timing JSON")
+    source.add_argument("--video", type=Path, help="recorded local video")
+    source.add_argument("--camera", type=int, help="open an RGB camera by index")
+    cmd.add_argument(
+        "--zone",
+        nargs=3,
+        type=int,
+        metavar=("CX", "CY", "SIDE"),
+        help="receiver center and expected cube side, in pixels",
+    )
+    cmd.add_argument("--max-frames", type=int, default=900)
+    cmd.add_argument(
+        "--interactive", action="store_true", help="change sorting rules between deliveries"
+    )
+    cmd.add_argument(
+        "--calibration", type=Path, help="optional fixed receiver and bin poses, simulation only"
+    )
+    cmd.add_argument("--prompt", default="动物放到 A 区，水果放到 B 区，剩下的放到 C 区")
+    cmd.add_argument(
+        "--backend",
+        choices=["local", "auto"],
+        default="local",
+        help="auto allows sending unclear face crops and conditions to the configured gateway",
+    )
+    cmd.add_argument(
+        "--budget", type=int, default=1, help="maximum model consultations in auto mode"
+    )
+    api_options(cmd)
+
+
+def _live_event(record):
+    names = {
+        "clear_station_first": "请先清空接收区，再用手持方块进入画面",
+        "waiting_for_hand": "等待手持方块进入接收位",
+        "hand_and_cube": "请保持方块稳定",
+        "offer_ready": "已识别递交意图，仅模拟，请勿在空中松手",
+        "hand_retreating": "观察到手正在离开",
+        "simulate_delivery": "已模拟分拣，请清空接收区",
+        "canceled": "已取消，清空接收区后重试",
+    }
+    if record["event"] in names:
+        details = " ".join(
+            str(record[k]) for k in ("label", "destination", "reason") if record.get(k)
+        )
+        print(
+            f"{record['ms']:6d} ms  {names[record['event']]} {details}", file=sys.stderr, flush=True
+        )
+
+
+def _read_instruction():
+    # Windows PowerShell can prefix the first piped input line with a UTF-8 BOM.
+    return input().removeprefix("\ufeff").strip()
+
+
+def _hand_review(receiver):
+    last = receiver.moves[-1]
+    print(
+        f"第 {last['id']} 件已模拟送到 {last['destination']} 区。回车继续，输入新规则，或 q 结束。",
+        file=sys.stderr,
+    )
+    while True:
+        command = _read_instruction()
+        if command.lower() in {"q", "stop", "停止"}:
+            return False
+        if command:
+            try:
+                receiver.change(command)
+            except ValueError as exc:
+                print(f"{exc} 请重新输入。", file=sys.stderr)
+                continue
+        return True
+
+
+def run_hand(args):
+    from .palm import SHA256, PalmDetector, install_model
+
+    if args.command == "hand-model":
+        path = install_model()
+        PalmDetector(path)
+        return {"model": path.name, "sha256": SHA256, "loaded": True}, "hand-model.json"
+
+    from collections import Counter
+    from contextlib import closing
+    from itertools import islice
+
+    from .handover import OfferAdvice, Receiver, Replay
+    from .handvision import Station, capture, references
+
+    live = args.camera is not None
+    replay = ROOT / "docs" / "handover.json" if args.demo else args.replay
+    if args.max_frames < 1 or args.budget < 1 or (live and args.camera < 0):
+        raise ValueError("Invalid frame limit, budget or camera ID.")
+    if replay and (args.backend != "local" or args.zone):
+        raise ValueError("Annotated replay has no images. Use local without --zone.")
+    table = Layers.read(args.calibration).table if args.calibration else None
+    consult = (
+        OfferAdvice(lambda: settings_for(args), args.budget) if args.backend == "auto" else None
+    )
+    receiver = Receiver(
+        args.prompt, on_event=_live_event if live else None, consult=consult, table=table
+    )
+    station = None
+    if replay:
+        stream = Replay.read(replay).readings()
+        stem = "demo" if args.demo else replay.stem
+    else:
+        station = Station(PalmDetector(), references(args.data), args.zone)
+        if live:
+            print("本地模拟，不控制实机。将接收区清空后展示方块。按 Ctrl+C 结束。", file=sys.stderr)
+        stream = capture(args.camera if live else args.video, station, args.max_frames)
+        stem = f"camera-{args.camera}" if live else args.video.stem
+    counts = Counter()
+    blocked = Counter()
+    interrupted = False
+    with closing(stream):
+        try:
+            for reading in islice(stream, args.max_frames):
+                counts[reading.phase] += 1
+                if reading.reason:
+                    blocked[reading.reason] += 1
+                    if live and blocked[reading.reason] == 15:
+                        print(
+                            f"接收区多次未通过检查（{reading.reason}），请查看 docs/handover.md。",
+                            file=sys.stderr,
+                        )
+                previous = len(receiver.moves)
+                receiver.feed(reading)
+                if (
+                    args.interactive
+                    and len(receiver.moves) > previous
+                    and not _hand_review(receiver)
+                ):
+                    interrupted = True
+                    break
+        except (KeyboardInterrupt, EOFError):
+            interrupted = True
+    result = receiver.report()
+    if interrupted:
+        result["status"] = "interrupted"
+    usage = consult.usage if consult else []
+    result.update(
+        mode="annotated_replay" if replay else "rgb_camera" if live else "rgb_video",
+        phase_counts=dict(counts),
+        blocked_frames=dict(blocked),
+        api={"requests": sum(item["requests"] for item in usage), "consultations": usage},
+    )
+    if station:
+        result.update(zone_px=station.zone, local_gallery=station.refs is not None)
+    return result, f"{stem}.handover.json"
+
+
 def task_commands(commands):
     cal = commands.add_parser("calibrate", help="fit and validate a fixed-height plane from JSON")
     cal.add_argument("profile", type=Path)
@@ -185,7 +343,7 @@ def _review_step(step, obs):
     print(f"第 {step} 步已核对，当前桌面有 {labels}", file=sys.stderr)
     print("回车继续，输入新指令替换剩余任务，或输入 q 暂停。", file=sys.stderr)
     try:
-        return input()
+        return _read_instruction()
     except (EOFError, KeyboardInterrupt):
         return "q"
 
@@ -292,6 +450,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "out")
     commands = parser.add_subparsers(dest="command", required=True)
     task_commands(commands)
+    hand_commands(commands)
     commands.add_parser("evaluate", help="score counts without sending data anywhere")
     check = commands.add_parser(
         "api-check", help="list gateway models and optionally test synthetic images"
@@ -350,7 +509,10 @@ def main() -> int:
             print(json.dumps(result, indent=2, ensure_ascii=False))
             ok = result["vision_ok"] if args.vision else result["model_listed"]
             return 0 if ok else 1
-        if args.command in {"plan", "calibrate", "verify", "sequence"}:
+        if args.command in {"hand-model", "handover"}:
+            result, filename = run_hand(args)
+            dest = args.out / filename
+        elif args.command in {"plan", "calibrate", "verify", "sequence"}:
             result, filename = run_task(args)
             dest = args.out / filename
         elif args.command == "evaluate":
@@ -362,6 +524,13 @@ def main() -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         summary = {k: v for k, v in result.items() if k not in {"rows", "observations", "trace"}}
+        if args.command == "handover":
+            summary["actions"] = [
+                {k: v for k, v in action.items() if k != "path"} for action in result["actions"]
+            ]
+            summary["cancellations"] = [
+                t["reason"] for t in result["trace"] if t["event"] == "canceled"
+            ]
         if args.command == "sequence":
             summary["actions"] = [
                 {

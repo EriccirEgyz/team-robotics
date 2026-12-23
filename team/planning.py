@@ -128,7 +128,7 @@ INSTRUCTIONS = (
 )
 
 
-def _semantic(query, labels):
+def semantic_ids(query, labels):
     query = {"鞋子": "鞋", "小狗": "狗"}.get(query, query)
     if query in _GROUPS:
         return [i for i, label in labels.items() if label in _GROUPS[query]]
@@ -148,7 +148,7 @@ def resolve(task: Task, scene: Scene, labels: dict[int, str]) -> Selection | Non
         return None
     near = re.fullmatch(r"离(.+?)最近的(.+)", task.query)
     if near:
-        anchors, targets = [_semantic(q, labels) for q in near.groups()]
+        anchors, targets = [semantic_ids(q, labels) for q in near.groups()]
         if not anchors or len(anchors) != 1 or targets is None:
             return None
         xy = {obj.id: obj.center for obj in scene.cubes}
@@ -156,7 +156,7 @@ def resolve(task: Task, scene: Scene, labels: dict[int, str]) -> Selection | Non
         ranked = sorted((dist(xy[i], xy[anchor]), i) for i in targets if i != anchor)
         ids = [i for d, i in ranked if d <= ranked[0][0] + 6]
     else:
-        ids = _semantic(task.query, labels)
+        ids = semantic_ids(task.query, labels)
         if ids is None:
             return None
     if not ids:
